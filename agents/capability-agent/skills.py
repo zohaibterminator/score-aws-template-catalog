@@ -102,14 +102,16 @@ SCORE_TYPES: dict[str, dict[str, Any]] = {
                        "require": ["cluster_security_group_id"],
                        "when": {("bastion_access_mode", "ssh"): ["public_subnet_id"]}},
     # One application service on ECS: a new VPC, the cluster (FARGATE or EC2), the service behind an internal NLB,
-    # ECR and, with bitbucket_repository_uuid, the role the app's Bitbucket pipeline assumes to push and deploy.
+    # ECR and a bastion (enable_bastion, score-api default true, as EKS bundles network-access; bastion_access_mode ssm
+    # or ssh). The deployer (Orchestra, outside the platform) owns the running image after the first apply.
     # "allowed_upper": allowlists whose values are uppercase (AWS launch types); forms may send "Fargate".
     "ecs": {"endpoint": "ecs", "fields": ["workload"],
-            "allowed": {"environment": ENVIRONMENTS, "plane": PLANES},
+            "allowed": {"environment": ENVIRONMENTS, "plane": PLANES, "bastion_access_mode": ["ssm", "ssh"]},
             "allowed_upper": {"launch_type": ["FARGATE", "EC2"]},
             "inputs": ["service_name", "aws_account_id", "region", "environment", "launch_type", "image",
                        "container_port", "health_check_path", "cpu", "memory", "desired_count", "min_count",
-                       "max_count", "instance_type", "bitbucket_repository_uuid"]},
+                       "max_count", "instance_type", "enable_bastion", "bastion_access_mode"],
+            "defaults": {"enable_bastion": True}},
 }
 # The modules' own can(regex(...)) validations, checked before score-api and advertised as schema patterns so forms
 # can validate too. Keep in step with score-tf-modules variables.tf.
@@ -125,7 +127,7 @@ INPUT_PATTERNS = {
                        "ssh_key_name": "^[A-Za-z0-9._-]{1,255}$"},
     "ecs": {"service_name": "^[a-z][a-z0-9-]{1,26}[a-z0-9]$", "aws_account_id": "^[0-9]{12}$",
             "region": "^[a-z]{2}(-gov)?-[a-z]+-[0-9]$", "health_check_path": "^/[^\\s]*$",
-            "image": "^[A-Za-z0-9._/:@-]+$", "bitbucket_repository_uuid": "^[{][0-9a-fA-F-]{36}[}]$"},
+            "image": "^[A-Za-z0-9._/:@-]+$"},
 }
 # Status filters: the prefix of each capability's Terraform CR names.
 CAPABILITIES = ["rds", "eks", "ecs", "network-access"]

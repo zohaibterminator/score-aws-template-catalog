@@ -30,7 +30,7 @@ TOOL = "infra.aws_terraform.provision_ecs"
 GUID = "7b1a2b3c-0000-4000-8000-0000000000e5"
 INPUTS = {"workload", "service_name", "aws_account_id", "region", "environment", "launch_type", "image",
           "container_port", "health_check_path", "cpu", "memory", "desired_count", "min_count", "max_count",
-          "instance_type", "bitbucket_repository_uuid"}
+          "instance_type", "enable_bastion", "bastion_access_mode"}
 calls: list[tuple[str, dict]] = []
 
 
@@ -71,36 +71,39 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tools = {t["id"]: t for t in manifest["tools"]}
         schema = tools[TOOL]["inputSchema"]
         props = schema["properties"]
-        # Platform settings (OIDC provider, audience, runner role) and network allow-lists are never inputs.
+        # Platform settings (runner role, fixed bastion address) and network allow-lists are never inputs.
         assert set(props) == INPUTS, sorted(set(props) ^ INPUTS)
         assert set(schema["required"]) == {"workload", "service_name", "aws_account_id", "region"}, schema["required"]
         assert props["launch_type"]["enum"] == ["FARGATE", "EC2"] and props["launch_type"]["default"] == "FARGATE"
         assert props["container_port"]["type"] == "number" and props["container_port"]["default"] == 8080
         assert props["service_name"]["pattern"].startswith("^[a-z]"), props["service_name"]
+        # The bastion is advertised like the EKS bundle: on by default, ssm or ssh; its fixed address never an input.
+        assert props["enable_bastion"]["type"] == "boolean" and props["enable_bastion"]["default"] is True, props["enable_bastion"]
+        assert props["bastion_access_mode"]["enum"] == ["ssm", "ssh"], props["bastion_access_mode"]
         assert "ECS" in tools["infra.score_api.delete_all_resources"]["description"]
 
         request = {"workload": "tapestry-ecs", "service_name": "tapestry-demo", "aws_account_id": "412662188858",
                    "region": "us-east-1"}
         # A form label ("Ec2") is normalised to the AWS value; only what the user gave is sent.
         task = rpc(client, {"skill": "call_tool", "tool": TOOL, "arguments": {
-            **request, "launch_type": "Ec2", "health_check_path": "/healthz",
-            "bitbucket_repository_uuid": "{01234567-89ab-cdef-0123-456789abcdef}"}})["task"]
+            **request, "launch_type": "Ec2", "health_check_path": "/healthz", "bastion_access_mode": "SSH"}})["task"]
         assert task["status"]["state"] == "TASK_STATE_COMPLETED", task["status"]
         text = task["status"]["message"]["parts"][0]["text"]
-        assert f"ecs-{GUID}" in text and f"tf-output-{GUID}" in text and "NLB" in text, text
+        assert f"ecs-{GUID}" in text and f"tf-output-{GUID}" in text and "NLB" in text and "bastion" in text, text
         endpoint, body = calls[-1]
         assert endpoint == "ecs", endpoint
-        assert body == {**request, "launch_type": "EC2", "health_check_path": "/healthz",
-                        "bitbucket_repository_uuid": "{01234567-89ab-cdef-0123-456789abcdef}"}, body
+        assert body == {**request, "launch_type": "EC2", "health_check_path": "/healthz", "bastion_access_mode": "ssh"}, body
 
         before = len(calls)
         for bad, field in (({**request, "launch_type": "k8s"}, "launch_type"),
                            ({**request, "service_name": "Tapestry_Demo"}, "service_name"),
-                           ({**request, "bitbucket_repository_uuid": "0123"}, "bitbucket_repository_uuid"),
                            ({**request, "health_check_path": "healthz"}, "health_check_path"),
-                           ({**request, "bitbucket_oidc_provider_arn": "arn:aws:iam::1:oidc-provider/x"},
-                            "bitbucket_oidc_provider_arn"),
-                           ({**request, "vpc_cidr": "10.0.0.0/16"}, "vpc_cidr")):
+                           ({**request, "bitbucket_repository_uuid": "{01234567-89ab-cdef-0123-456789abcdef}"},
+                            "bitbucket_repository_uuid"),
+                           ({**request, "vpc_cidr": "10.0.0.0/16"}, "vpc_cidr"),
+                           ({**request, "bastion_access_mode": "rdp"}, "bastion_access_mode"),
+                           ({**request, "bastion_eip_allocation_id": "eipalloc-01c9e84df5abe6ee2"},
+                            "bastion_eip_allocation_id")):
             data = rpc(client, {"skill": "call_tool", "tool": TOOL, "arguments": bad})["message"]["parts"][1]["data"]
             assert data["verdict"] == "rejected" and field in {i["field"] for i in data["issues"]}, (field, data)
         assert len(calls) == before, "invalid requests must not reach score-api"

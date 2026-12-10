@@ -195,9 +195,9 @@ def _outcome(result: dict[str, Any]) -> str:
                      f"will be in Secret {result.get('network_access_output_secret')}.")
     elif str(result.get("terraform_cr", "")).startswith("ecs-"):
         line = (f"score-api published {result['terraform_cr']} in namespace {result.get('namespace')}; Flux and "
-                "tofu-controller now create or update the VPC, ECS cluster, service, internal NLB and ECR repository "
-                f"(about 10 minutes). Outputs (load_balancer_dns_name, ecr_repository_url, ci_role_arn, "
-                f"port_forward_command) will be in Secret {result.get('output_secret')}.")
+                "tofu-controller now create or update the VPC, ECS cluster, service, internal NLB, ECR repository "
+                "and bastion (about 10 minutes). Outputs (cluster_name, task_definition_family, load_balancer_dns_name, "
+                f"connect_command, app_tunnel_command) will be in Secret {result.get('output_secret')}.")
     elif str(result.get("terraform_cr", "")).startswith("network-access-"):
         line = (f"score-api published {result['terraform_cr']} in namespace {result.get('namespace')}; Flux and "
                 "tofu-controller now create or update the bastion (a few minutes). The Session Manager command "
