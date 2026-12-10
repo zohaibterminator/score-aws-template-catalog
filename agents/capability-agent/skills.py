@@ -101,6 +101,15 @@ SCORE_TYPES: dict[str, dict[str, Any]] = {
                                   "cluster_security_group_id", "bastion_access_mode", "ssh_key_name", "public_subnet_id"],
                        "require": ["cluster_security_group_id"],
                        "when": {("bastion_access_mode", "ssh"): ["public_subnet_id"]}},
+    # One application service on ECS: a new VPC, the cluster (FARGATE or EC2), the service behind an internal NLB,
+    # ECR and, with bitbucket_repository_uuid, the role the app's Bitbucket pipeline assumes to push and deploy.
+    # "allowed_upper": allowlists whose values are uppercase (AWS launch types); forms may send "Fargate".
+    "ecs": {"endpoint": "ecs", "fields": ["workload"],
+            "allowed": {"environment": ENVIRONMENTS, "plane": PLANES},
+            "allowed_upper": {"launch_type": ["FARGATE", "EC2"]},
+            "inputs": ["service_name", "aws_account_id", "region", "environment", "launch_type", "image",
+                       "container_port", "health_check_path", "cpu", "memory", "desired_count", "min_count",
+                       "max_count", "instance_type", "bitbucket_repository_uuid"]},
 }
 # The modules' own can(regex(...)) validations, checked before score-api and advertised as schema patterns so forms
 # can validate too. Keep in step with score-tf-modules variables.tf.
@@ -114,9 +123,12 @@ INPUT_PATTERNS = {
                        "cluster_security_group_id": "^sg-" + _ID,
                        "vpc_cidr": "^([0-9]{1,3}[.]){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$",
                        "ssh_key_name": "^[A-Za-z0-9._-]{1,255}$"},
+    "ecs": {"service_name": "^[a-z][a-z0-9-]{1,26}[a-z0-9]$", "aws_account_id": "^[0-9]{12}$",
+            "region": "^[a-z]{2}(-gov)?-[a-z]+-[0-9]$", "health_check_path": "^/[^\\s]*$",
+            "image": "^[A-Za-z0-9._/:@-]+$", "bitbucket_repository_uuid": "^[{][0-9a-fA-F-]{36}[}]$"},
 }
 # Status filters: the prefix of each capability's Terraform CR names.
-CAPABILITIES = ["rds", "eks", "network-access"]
+CAPABILITIES = ["rds", "eks", "ecs", "network-access"]
 EXECUTABLE_SCORE_TYPES = set(SCORE_TYPES)
 FIELD_SCHEMAS = {"workload": WORKLOAD_SCHEMA, "image": IMAGE_SCHEMA}
 
@@ -143,7 +155,8 @@ def _action_tools(agent: str) -> list[dict[str, Any]]:
             "agent": agent, "provider": "score_api", "name": "delete_all_resources",
             "id": f"{agent}.score_api.delete_all_resources",
             "description": "Destroys everything provisioned through score-api: every RDS database, every EKS "
-                           "cluster (with its VPC, node group and ingress load balancer) and every network-access "
+                           "cluster (with its VPC, node group and ingress load balancer), every ECS service stack "
+                           "(with its VPC, cluster, NLB and ECR repository) and every network-access "
                            "bastion. Removes the Terraform resources so terraform "
                            "destroy deletes them in AWS, and cleans up their Secrets. Without confirm it only reports "
                            "what would be deleted. Takes 5-20 minutes (EKS clusters keep destroying for ~15 minutes "
@@ -215,7 +228,7 @@ def tool_manifest(report: dict[str, Any], platform: str = "valueops", agent: str
                 for field, value in spec.get("defaults", {}).items():
                     if field in properties:
                         properties[field] = {**properties[field], "default": value}
-            for field, allowed in spec["allowed"].items():
+            for field, allowed in {**spec["allowed"], **spec.get("allowed_upper", {})}.items():
                 if field in properties:
                     properties[field] = {**properties[field], "enum": allowed}
             properties = {**{f: FIELD_SCHEMAS[f] for f in spec["fields"]}, **properties}
@@ -450,6 +463,11 @@ def prepare_provision(report: dict[str, Any], tool_id: str, arguments: dict[str,
     for name, allowed in spec["allowed"].items():
         if isinstance(arguments.get(name), str):
             arguments[name] = arguments[name].strip().lower()
+            if arguments[name] not in allowed:
+                issues.append({"field": name, "problem": f"must be one of {allowed}"})
+    for name, allowed in spec.get("allowed_upper", {}).items():
+        if isinstance(arguments.get(name), str):
+            arguments[name] = arguments[name].strip().upper()
             if arguments[name] not in allowed:
                 issues.append({"field": name, "problem": f"must be one of {allowed}"})
     # A JSON number loses trailing zeros (1.30 becomes 1.3), so versions must be strings.

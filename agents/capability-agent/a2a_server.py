@@ -176,8 +176,10 @@ def _outcome(result: dict[str, Any]) -> str:
     if status == "dry_run":
         eks = str(result.get("would_delete_eks_workloads") or "").strip()
         net = str(result.get("would_delete_network_access_workloads") or "").strip()
+        ecs = str(result.get("would_delete_ecs_workloads") or "").strip()
         return (f"Dry run: would delete workloads [{result.get('would_delete_workloads', '')}]"
                 + (f" and EKS clusters [{eks}]" if eks else "")
+                + (f" and ECS services [{ecs}]" if ecs else "")
                 + (f" and network-access bastions [{net}]" if net else "") + ". "
                 f'Send arguments {{"confirm": "{DELETE_CONFIRMATION}"}} to delete them.')
     if "wiped_workloads" in result:
@@ -191,6 +193,11 @@ def _outcome(result: dict[str, Any]) -> str:
                      "and creates the bastion, the load balancer controller, NGINX and the NLB (about 10 more "
                      f"minutes); its outputs (ssm_start_session_command, ssh_command, ingress_load_balancer_hostname) "
                      f"will be in Secret {result.get('network_access_output_secret')}.")
+    elif str(result.get("terraform_cr", "")).startswith("ecs-"):
+        line = (f"score-api published {result['terraform_cr']} in namespace {result.get('namespace')}; Flux and "
+                "tofu-controller now create or update the VPC, ECS cluster, service, internal NLB and ECR repository "
+                f"(about 10 minutes). Outputs (load_balancer_dns_name, ecr_repository_url, ci_role_arn, "
+                f"port_forward_command) will be in Secret {result.get('output_secret')}.")
     elif str(result.get("terraform_cr", "")).startswith("network-access-"):
         line = (f"score-api published {result['terraform_cr']} in namespace {result.get('namespace')}; Flux and "
                 "tofu-controller now create or update the bastion (a few minutes). The Session Manager command "
@@ -229,15 +236,17 @@ def _delete_all_outcome(result: dict[str, Any]) -> str:
     def names(key: str) -> str:
         return ", ".join(str(result.get(key) or "").split())
     parts = []
-    if names("wiped_workloads") or names("wiped_eks_workloads") or names("wiped_network_access_workloads"):
+    if (names("wiped_workloads") or names("wiped_eks_workloads") or names("wiped_network_access_workloads")
+            or names("wiped_ecs_workloads")):
         parts.append(f"Wiped RDS workloads [{names('wiped_workloads')}], EKS workloads "
-                     f"[{names('wiped_eks_workloads')}] and network-access workloads "
-                     f"[{names('wiped_network_access_workloads')}].")
+                     f"[{names('wiped_eks_workloads')}], ECS workloads [{names('wiped_ecs_workloads')}] and "
+                     f"network-access workloads [{names('wiped_network_access_workloads')}].")
     done = ", ".join(filter(None, (names("destroyed_by_terraform"), names("eks_destroyed_by_terraform"),
-                                   names("network_access_destroyed_by_terraform"))))
+                                   names("ecs_destroyed_by_terraform"), names("network_access_destroyed_by_terraform"))))
     parts.append(f"Destroyed by Terraform before this task finished: [{done}]." if done
                  else "Nothing had finished destroying when this task finished.")
-    running = ", ".join(filter(None, (names("eks_destroy_in_progress"), names("network_access_destroy_in_progress"))))
+    running = ", ".join(filter(None, (names("eks_destroy_in_progress"), names("ecs_destroy_in_progress"),
+                                      names("network_access_destroy_in_progress"))))
     if running:
         parts.append(f"Still being destroyed when this task finished (continues in the background, EKS ~15 minutes): "
                      f"[{running}]. This result is not updated later; check the current "
