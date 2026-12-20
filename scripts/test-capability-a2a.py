@@ -70,16 +70,20 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     with TestClient(app) as client:
         assert client.get("/readyz").status_code == 503
 
-        # A failed agent crawl is reported to the caller and not cached.
+        # A failed crawl (model down, key revoked) does not break discovery: the deterministic facts are served,
+        # with the same tools and inputs and plainer descriptions, and nothing is cached.
         fail_next_crawl = True
-        text, _ = reply(send(client, {"data": {"skill": "list_capabilities"}}))
-        assert text.startswith("Could not read the repositories: RuntimeError"), text
+        text, data = reply(send(client, {"data": {"skill": "list_capabilities"}}))
+        [tool] = data["tools"]
+        assert tool["id"] == "infra.aws_terraform.provision_postgres", tool["id"]
+        assert tool["description"] == "Provision aws_db_instance.this.", tool["description"]
+        assert set(tool["inputSchema"]["properties"]) == {"region", "environment", "instance_class", "storage_gb"}
         assert store.snapshot is None and crawls == []
         fail_next_crawl = False
 
-        # Cost guard: right after a failure the agent backs off instead of re-running a paid crawl.
-        text, _ = reply(send(client, {"data": {"skill": "list_capabilities"}}))
-        assert "next attempt in" in text and crawls == [], text
+        # Cost guard: right after a failure the agent backs off instead of re-running a paid crawl; still answers.
+        text, data = reply(send(client, {"data": {"skill": "list_capabilities"}}))
+        assert data["tools"] and crawls == [], text
         assert 0 < store.retry_in() <= 60
         store._retry_at = 0.0  # the backoff has passed
 
@@ -204,6 +208,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     other = CapabilityStore(str(module_repo), "does-not-matter", str(score_repo), None, tmp / "work-c",
                             describe=fake_llm_crawl, check_interval=0, cache_dir=cache)
     assert other.snapshot is None, "a crawl saved for other refs is never served"
+
+# No LLM configured at all: list_capabilities answers from the facts for free and never tries a crawl.
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    tmp = Path(tmp)
+    module_repo, score_repo = make_fixture(tmp)
+    store = CapabilityStore(str(module_repo), None, str(score_repo), None, tmp / "work", describe=None, check_interval=0)
+    with TestClient(build_app(store, public_url="http://agent/", auth_token=TOKEN, warm_up=False)) as client:
+        _, data = reply(send(client, {"data": {"skill": "list_capabilities"}}))
+        assert [t["id"] for t in data["tools"]] == ["infra.aws_terraform.provision_postgres"]
+        assert store.snapshot is None and store.retry_in() == 0
 
 print("Capability A2A checks passed: LLM crawl only for list_capabilities, cache per commit, failed crawls not "
       "cached, agent card, bearer auth, list/check skills.")

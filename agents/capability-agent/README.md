@@ -13,7 +13,7 @@ Other agent ──A2A──▶ "What capabilities do you have?"
           Has the Git ref moved since the last crawl?  (git ls-remote, at most every GIT_CHECK_SECONDS)
               │ no                          │ yes
               ▼                             ▼
-      reuse cached crawl         clone repos ─▶ Claude crawls them:
+      reuse cached crawl         clone repos ─▶ the LLM crawls them:
                                    list_files, read_file (*.tf, provisioners, READMEs),
                                    get_facts (HCL parser) ─▶ submit_capabilities
                                              │
@@ -29,9 +29,9 @@ Other agent ◀──A2A── capability list (text + JSON), with the Git commi
 - **The agent does the crawling.** It reads the Terraform and provisioner files itself, including comments. The HCL parser is one of its tools, so it can check what it read against exact variables, resources and conditions.
 - **Grounded output.** Any capability, variable, attribute or constraint the LLM names that doesn't exist in the repos is dropped. Constraints have to cite a file that exists.
 
-### Claude
+### The LLM (any model)
 
-**Claude is used for exactly one thing: describing the capabilities when a `list_capabilities` request arrives and the repositories have a new commit.** Nothing else calls it: every score-api call (provisioning, network-access, delete-all, credentials, status), `check_request`, start-up and free text are handled by code from deterministic Terraform and Score facts read from Git. Free-text questions are not answered. The last crawl is saved to a persistent volume (`CRAWL_CACHE_DIR`), so a pod restart reuses it instead of crawling again while the commits are unchanged. The agent runs on Claude through the official `anthropic` Python SDK's Tool Runner (`client.beta.messages.tool_runner`), which handles the tool-call loop. The code defaults to `claude-opus-5`; the Kubernetes manifest sets `ANTHROPIC_MODEL=claude-sonnet-5`, which is cheaper and handles this crawl well. Opus 5 and Fable requests opt into server-side refusal fallbacks; other models are called without them. A crawl is capped at 40 tool rounds and a question at 15.
+**The LLM is used for exactly one thing: describing the capabilities when a `list_capabilities` request arrives and the repositories have a new commit.** Nothing else calls it: every score-api call (provisioning, network-access, delete-all, credentials, status), `check_request`, start-up and free text are handled by code from deterministic Terraform and Score facts read from Git. Free-text questions are not answered. The last crawl is saved to a persistent volume (`CRAWL_CACHE_DIR`), so a pod restart reuses it instead of crawling again while the commits are unchanged. Since 0.3.21 the crawl works with **any model**: it runs its own tool loop over the OpenAI-compatible chat completions API (streamed, no retries), which LiteLLM serves for every model it knows, so switching models is a change of `LLM_MODEL` only. The manifest uses `foundry-gpt-5.4-mini` through LiteLLM. The loop stops as soon as the model submits, and a crawl is capped at 40 tool rounds. **If the crawl fails, or no key is set, `list_capabilities` still answers** from the deterministic facts: the same tools, inputs and validation, with summaries `Provision <resources>.` and the Terraform variable descriptions as input text.
 
 Requests enable server-side refusal fallbacks (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`). If a safety classifier declines, the API re-runs the request on a fallback model instead of stopping. If the whole chain still declines, or a response is cut off at `max_tokens`, the crawl fails and nothing is cached.
 
@@ -82,7 +82,7 @@ When `SCORE_API_SECRET` is set, the manifest also lists what the agent can execu
 | --- | --- |
 | `a2a_server.py` | A2A endpoint: Agent Card, bearer auth, routing messages to the agent or the skills, `/healthz`, `/readyz` |
 | `store.py` | Checks Git for new commits, runs the crawl, caches the result per commit |
-| `capability_agent.py` | The crawling Claude agent (tools, prompt, `describe_with_llm`, `run_claude`) and a one-shot CLI |
+| `capability_agent.py` | The crawling LLM agent (tools, prompt, `describe_with_llm`, the model-neutral tool loop `run_llm`) and a one-shot CLI |
 | `qa.py` | The Claude agent that answers free-text questions using `list_capabilities` / `check_request` / file tools |
 | `report.py` | Builds the facts and merges the agent's output, dropping anything ungrounded |
 | `terraform_facts.py`, `score_bindings.py` | Parsers the agent uses as tools (Terraform via `python-hcl2`, Score provisioners) |
@@ -94,14 +94,13 @@ When `SCORE_API_SECRET` is set, the manifest also lists what the agent can execu
 
 | Env var | Default | Purpose |
 | --- | --- | --- |
-| `ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY_FILE` | required | Claude API key |
-| `ANTHROPIC_MODEL` | `claude-opus-5` | Any Claude model, e.g. `azure_ai/claude-opus-4-8` through a gateway (manifest) |
-| `ANTHROPIC_BASE_URL` | Anthropic API | Gateway URL for the model (Anthropic Messages API compatible), read by the SDK |
-| `ANTHROPIC_PROMPT_CACHING` | `true` | `false` if the gateway rejects the top-level `cache_control` parameter |
+| `LLM_API_KEY` or `LLM_API_KEY_FILE` | unset | Key for the model gateway. Unset: no LLM, `list_capabilities` serves the deterministic facts. The older `ANTHROPIC_API_KEY(_FILE)` is still read |
+| `LLM_MODEL` | `claude-opus-5` | Any model the gateway serves, e.g. `foundry-gpt-5.4-mini` (manifest). Falls back to `ANTHROPIC_MODEL` |
+| `LLM_BASE_URL` | `https://api.anthropic.com` | OpenAI-compatible gateway; the agent adds `/v1/chat/completions` (LiteLLM in the manifest). Falls back to `ANTHROPIC_BASE_URL` |
 | `A2A_AUTH_TOKEN` or `A2A_AUTH_TOKEN_FILE` | required | Bearer token for callers (`A2A_ALLOW_ANONYMOUS=true` for local testing only) |
 | `MODULE_REPO` / `MODULE_REF` | `score-tf-modules` on GitHub / default branch | Terraform repo to crawl (`terraform-aws/`, `eks/`, `network-access/`). The manifest sets `MODULE_REF=main`, so any new commit there is crawled automatically; Flux deploys from the tag on its `score-provisioner-modules` source, so a module change is advertised before it is deployed until that tag moves. |
 | `SCORE_REPO` / `SCORE_REF` | unset | Score provisioner repo. Without it, the Score mapping is not reported. |
-| `MAX_CRAWLS_PER_HOUR` | `6` | Cost guard: at most this many Claude crawls per hour. A failed crawl is retried after 1, 2, 4 ... up to 30 minutes, and the previous crawl keeps being served meanwhile. Every Claude run logs its rounds and tokens (`Claude crawl (...)`, `Claude question (...)`). |
+| `MAX_CRAWLS_PER_HOUR` | `6` | Cost guard: at most this many LLM crawls per hour. A failed crawl is retried after 1, 2, 4 ... up to 30 minutes, and the previous crawl keeps being served meanwhile. Every LLM run logs its rounds and tokens (`LLM crawl (...)`). |
 | `GIT_CHECK_SECONDS` | `60` | How often requests may check Git for a new commit |
 | `MANIFEST_PROVIDER` / `MANIFEST_AGENT` / `MANIFEST_PLANE` | `valueops` / `infra` / `resource` | Top-level `provider`, each tool's `agent`, and the top-level `plane` in the manifest |
 | `GIT_TOKEN` or `GIT_TOKEN_FILE`, `GIT_USER`, `GIT_TOKEN_HOST` | unset, `x-access-token`, `https://github.com/` | Private repo access. Sent as an HTTP header through Git's environment config, never on the command line. |
@@ -126,8 +125,8 @@ Wait for `Agent found N capabilities at <commit>` in the log. One-shot crawl wit
 
 1. **Build and push the image** from this directory (PowerShell or any shell):
    ```sh
-   podman build -t docker.io/abdurrahman126/score-capability-agent:0.3.20 .
-   podman push docker.io/abdurrahman126/score-capability-agent:0.3.20
+   podman build -t docker.io/abdurrahman126/score-capability-agent:0.3.21 .
+   podman push docker.io/abdurrahman126/score-capability-agent:0.3.21
    ```
 2. **Set up Vault** as described at the top of [`k8s/vault-policy.hcl`](k8s/vault-policy.hcl): a policy, a `capability-agent-role` bound to the `score-capability-agent` service account, and `secret/capability-agent/config` with `a2a_token`, `anthropic_api_key` and `git_token` (a read-only GitHub token for both repos). The policy also reads score-api's `secret/score-api/app-secret`, so the agent can call score-api.
 3. **Apply the single manifest** [`k8s/capability-agent.yaml`](k8s/capability-agent.yaml) (ServiceAccount, Deployment, Service, TLS Issuer/Certificate, Ingress). In Rancher: cluster → Import YAML → namespace `default`. Or:

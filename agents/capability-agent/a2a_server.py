@@ -34,7 +34,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 import skills
-from capability_agent import DEFAULT_MODEL, DEFAULT_MODULE_REPO, describe_with_llm
+from capability_agent import DEFAULT_MODULE_REPO, describe_with_llm, llm_settings
 from score_api import ACCESS_KEY_ID, DELETE_CONFIRMATION, SECRET_ACCESS_KEY, ScoreApi, ScoreApiError
 from store import CapabilityStore, Snapshot
 
@@ -272,7 +272,7 @@ class CapabilityExecutor(AgentExecutor):
         return [new_text_part(text)] + ([new_data_part(data)] if data is not None else [])
 
     async def handle(self, context: RequestContext) -> list:
-        # Claude is used for exactly one thing: describing the capabilities for list_capabilities. Everything else
+        # The LLM is used for exactly one thing: describing the capabilities for list_capabilities. Everything else
         # (check_request, free text, unknown skills) is answered by code, without the LLM.
         requests = structured_requests(context.message)
         if not requests:
@@ -507,11 +507,14 @@ def main() -> None:
     auth_token = secret("A2A_AUTH_TOKEN")
     if not auth_token and os.environ.get("A2A_ALLOW_ANONYMOUS") != "true":
         raise SystemExit("Set A2A_AUTH_TOKEN (or A2A_AUTH_TOKEN_FILE), or A2A_ALLOW_ANONYMOUS=true for local testing.")
-    key = secret("ANTHROPIC_API_KEY")
-    if not key:
-        raise SystemExit("Set ANTHROPIC_API_KEY (or ANTHROPIC_API_KEY_FILE): list_capabilities needs Claude.")
-    os.environ["ANTHROPIC_API_KEY"] = key
-    model = os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL)
+    llm = llm_settings()
+    describe = None
+    if llm["api_key"]:
+        model, base_url, api_key = llm["model"], llm["base_url"], llm["api_key"]
+        describe = lambda report, roots: describe_with_llm(report, roots, model, base_url, api_key)  # noqa: E731
+        log.info("list_capabilities descriptions: model %s at %s", model, base_url)
+    else:
+        log.warning("No LLM key (LLM_API_KEY or LLM_API_KEY_FILE): list_capabilities serves the deterministic facts.")
 
     store = CapabilityStore(
         module_repo=os.environ.get("MODULE_REPO", DEFAULT_MODULE_REPO),
@@ -519,7 +522,7 @@ def main() -> None:
         score_repo=os.environ.get("SCORE_REPO") or None,
         score_ref=os.environ.get("SCORE_REF") or None,
         workdir=Path(os.environ.get("CHECKOUT_DIR") or tempfile.mkdtemp(prefix="capability-agent-")),
-        describe=lambda report, roots: describe_with_llm(report, roots, model),
+        describe=describe,
         check_interval=float(os.environ.get("GIT_CHECK_SECONDS", "60")),
         max_crawls_per_hour=int(os.environ.get("MAX_CRAWLS_PER_HOUR", "6")),
         cache_dir=Path(os.environ["CRAWL_CACHE_DIR"]) if os.environ.get("CRAWL_CACHE_DIR") else None,

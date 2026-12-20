@@ -62,7 +62,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: agent
-        image: docker.io/abdurrahman126/score-capability-agent:0.3.20
+        image: docker.io/abdurrahman126/score-capability-agent:0.3.21
         imagePullPolicy: Always       # re-pull when an image tag is rebuilt; switch to IfNotPresent once tags are immutable
         ports:
         - name: http
@@ -80,21 +80,19 @@ spec:
           value: https://score-capability-agent.apps.ai.cdis.systemsltd.local/
         - name: GIT_CHECK_SECONDS
           value: "60"            # how often a request may check Git for a new commit (then the agent re-crawls)
-        - name: MAX_CRAWLS_PER_HOUR    # cost guard: Claude crawls allowed per hour; failed crawls also back off 1-30 min
-          value: "2"                   # Claude runs ONLY for list_capabilities on a new commit; nothing else calls it
-        - name: ANTHROPIC_MODEL
-          value: azure_ai/claude-opus-4-8
-        - name: ANTHROPIC_BASE_URL     # LiteLLM gateway (Anthropic Messages API); the SDK adds /v1/messages, so no /v1 here
+        - name: MAX_CRAWLS_PER_HOUR    # cost guard: LLM crawls allowed per hour; failed crawls also back off 1-30 min
+          value: "2"                   # the LLM runs ONLY for list_capabilities on a new commit; nothing else calls it
+        - name: LLM_MODEL              # any model the LiteLLM key may use; switching models needs no code change
+          value: foundry-gpt-5.4-mini
+        - name: LLM_BASE_URL           # LiteLLM gateway, OpenAI-compatible API (the agent adds /v1/chat/completions)
           value: http://litellm.apps.ai.cdis.systemsltd.local
-        - name: ANTHROPIC_PROMPT_CACHING   # on, as in the running Deployment; "false" if the gateway rejects cache_control
-          value: "true"
-        - name: CRAWL_CACHE_DIR        # last Claude crawl, kept across restarts; reused while the commits match
+        - name: CRAWL_CACHE_DIR        # last LLM crawl, kept across restarts; reused while the commits match
           value: /cache
         - name: MANIFEST_PLANE         # top-level "plane" in the tool manifest
           value: resource
         - name: A2A_AUTH_TOKEN_FILE
           value: /vault/secrets/a2a-token
-        - name: ANTHROPIC_API_KEY_FILE
+        - name: LLM_API_KEY_FILE       # the LiteLLM key; still Vault field anthropic_api_key. Unset: facts only, no LLM
           value: /vault/secrets/anthropic-api-key
         - name: GIT_TOKEN_FILE
           value: /vault/secrets/git-token

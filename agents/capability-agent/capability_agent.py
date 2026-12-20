@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Claude agent that crawls Git repositories to find what Score workloads can deploy through Terraform."""
+"""LLM agent that crawls Git repositories to find what Score workloads can deploy through Terraform.
+
+Any model works: the crawl talks to an OpenAI-compatible chat completions endpoint (LiteLLM serves every model it
+knows this way), so switching models is a setting, not a code change.
+"""
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import logging
 from pathlib import Path
+import re
 import tempfile
+import typing
 from typing import Annotated, Any, Callable
+import urllib.error
+import urllib.request
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, create_model
 
 import report as report_builder
 from git_source import checkout
@@ -18,7 +27,9 @@ from git_source import checkout
 log = logging.getLogger(__name__)
 DEFAULT_MODULE_REPO = "https://github.com/zohaibterminator/score-tf-modules.git"
 DEFAULT_MODEL = "claude-opus-5"
-FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5")
+DEFAULT_BASE_URL = "https://api.anthropic.com"   # its OpenAI-compatible endpoint; normally LLM_BASE_URL is LiteLLM
+LLM_TIMEOUT_SECONDS = 900.0
+LLM_MAX_TOKENS = 16000
 MAX_FILE_BYTES = 60_000
 # score-k8s's generic built-in provisioners (added by `score-k8s init`). They describe no platform capability
 # and are large (~28k tokens between two projects), so the crawl never reads them.
@@ -141,73 +152,172 @@ def crawl_tools(roots: dict[str, Path], report: dict[str, Any], captured: dict[s
     return [*file_tools(roots), get_facts, submit_capabilities]
 
 
-def run_claude(system: str, prompt: str, tools: list[Callable[..., str]], model: str, max_iterations: int,
-               label: str = "claude"):
-    """Run Claude's tool loop to completion and return its final message. Logs the tokens it used."""
-    import anthropic
-    from anthropic import beta_tool
+class Tool:
+    """A Python function offered to the model: its JSON schema, and a call that validates the arguments first."""
 
-    # If a safety classifier declines, the API retries on a fallback model instead of stopping.
-    # Only the models with those classifiers take the parameter; lighter models are sent without it.
-    fallback = ({"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-                if model.startswith(FALLBACK_MODELS) else {})
-    caching = ({"cache_control": {"type": "ephemeral"}}
-               if os.environ.get("ANTHROPIC_PROMPT_CACHING", "true").lower() != "false" else {})
-    # ANTHROPIC_BASE_URL (read by the SDK) points the client at a gateway, e.g. one serving azure_ai/claude-opus-4-8.
-    # No automatic retries: a gateway timeout must not re-send (and re-bill) a request whose first copy the gateway
-    # still completes upstream. Streaming keeps tokens flowing, so idle timeouts (e.g. an ingress closing silent
-    # connections after 60 s) cannot cut a long response in the first place.
-    client = anthropic.Anthropic(max_retries=0, timeout=anthropic.Timeout(900.0, connect=30.0))
-    runner = client.beta.messages.tool_runner(
-        model=model,
-        max_tokens=16000,
-        system=system,
-        tools=[beta_tool(fn) for fn in tools],
-        messages=[{"role": "user", "content": prompt}],
-        max_iterations=max_iterations,
-        stream=True,
-        # Automatic prompt caching: each round re-sends the whole conversation (every file already read),
-        # so the cache point moves forward and earlier rounds are billed at the cache-read rate. Some gateways do
-        # not accept it; ANTHROPIC_PROMPT_CACHING=false turns it off.
-        **caching,
-        **fallback,
-    )
-    final, rounds = None, 0
-    used = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0}
+    def __init__(self, fn: Callable[..., str]):
+        self.fn = fn
+        self.name = fn.__name__
+        doc = inspect.getdoc(fn) or ""
+        self.description = doc.split("\n\n")[0].strip()
+        hints = typing.get_type_hints(fn, include_extras=True)
+        arg_docs = dict(re.findall(r"^\s+(\w+): (.+)$", doc.partition("Args:")[2], flags=re.M))
+        fields = {name: (hints[name], Field(description=arg_docs.get(name)))
+                  for name in inspect.signature(fn).parameters}
+        self.args_model = create_model(f"{self.name}_args", **fields)
+        self.parameters = _inline_refs(self.args_model.model_json_schema())
+
+    def spec(self) -> dict[str, Any]:
+        return {"type": "function",
+                "function": {"name": self.name, "description": self.description, "parameters": self.parameters}}
+
+    def call(self, arguments: dict[str, Any] | str) -> str:
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments or "{}")
+        validated = self.args_model.model_validate(arguments)
+        return self.fn(**{name: getattr(validated, name) for name in type(validated).model_fields})
+
+
+def _inline_refs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Resolve $ref/$defs and drop pydantic's titles: not every model behind a gateway accepts references."""
+    defs = schema.pop("$defs", {})
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return walk(defs[node["$ref"].rsplit("/", 1)[-1]])
+            return {k: walk(v) for k, v in node.items() if not (k == "title" and isinstance(v, str))}
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        return node
+
+    return walk(schema)
+
+
+def _chat_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    return f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+
+
+def _stream_round(url: str, api_key: str, body: dict[str, Any]) -> dict[str, Any]:
+    """One streamed chat completion: the assistant's text, tool calls, finish reason and token usage."""
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "text/event-stream"})
+    text, calls, finish, usage = [], {}, None, {}
     try:
-        for stream in runner:
-            message = stream.get_final_message()   # consumes the streamed round
-            final, rounds = message, rounds + 1
-            for key in used:
-                used[key] += getattr(message.usage, key, None) or 0
+        # The timeout applies to each read: streaming keeps tokens flowing, so an idle timeout in front of the
+        # gateway (e.g. an ingress closing silent connections after 60 s) cannot cut a long response.
+        with urllib.request.urlopen(request, timeout=LLM_TIMEOUT_SECONDS) as response:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                usage = chunk.get("usage") or usage
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    if delta.get("content"):
+                        text.append(delta["content"])
+                    for part in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(part.get("index", 0), {"id": "", "name": "", "arguments": ""})
+                        function = part.get("function") or {}
+                        slot["id"] = part.get("id") or slot["id"]
+                        slot["name"] = slot["name"] or function.get("name") or ""
+                        slot["arguments"] += function.get("arguments") or ""
+                    finish = choice.get("finish_reason") or finish
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(f"LLM gateway answered HTTP {exc.code}: {detail}") from None
+    return {"text": "".join(text), "calls": [calls[i] for i in sorted(calls)], "finish": finish, "usage": usage}
+
+
+def run_llm(system: str, prompt: str, tools: list[Callable[..., str]], model: str, max_iterations: int,
+            base_url: str, api_key: str, label: str = "llm", done: Callable[[], bool] = lambda: False) -> str:
+    """Run a tool loop on any model behind an OpenAI-compatible endpoint (LiteLLM serves every model this way).
+
+    Returns the model's last text. Stops as soon as done() is true, so no round is spent after the result is in.
+    No automatic retries: a gateway timeout must not re-send (and re-bill) a request whose first copy the gateway
+    still completes upstream. Logs the tokens it used.
+    """
+    by_name = {t.name: t for t in map(Tool, tools)}
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    url, rounds = _chat_url(base_url), 0
+    used = {"prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0}
+    final = ""
+    try:
+        while rounds < max_iterations:
+            result = _stream_round(url, api_key, {
+                "model": model, "messages": messages, "tools": [t.spec() for t in by_name.values()],
+                "max_tokens": LLM_MAX_TOKENS, "stream": True, "stream_options": {"include_usage": True}})
+            rounds += 1
+            usage = result["usage"]
+            used["prompt_tokens"] += usage.get("prompt_tokens") or 0
+            used["completion_tokens"] += usage.get("completion_tokens") or 0
+            used["cached_tokens"] += (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            final = result["text"] or final
+            if result["finish"] == "length":
+                raise RuntimeError("The model's response hit max_tokens before finishing.")
+            if result["finish"] == "content_filter":
+                raise RuntimeError("The model's provider filtered the response.")
+            if not result["calls"]:
+                break
+            calls = [{"id": c["id"] or f"call_{rounds}_{i}", "type": "function",
+                      "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
+                     for i, c in enumerate(result["calls"])]
+            messages.append({"role": "assistant", "content": result["text"] or None, "tool_calls": calls})
+            for call in calls:
+                name = call["function"]["name"]
+                try:
+                    if name not in by_name:
+                        raise ValueError(f"unknown tool {name}; use one of {sorted(by_name)}")
+                    output = by_name[name].call(call["function"]["arguments"])
+                except Exception as exc:  # the model sees the error and can correct its call
+                    output = f"Error: {type(exc).__name__}: {exc}"
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+            if done():
+                break
     finally:
-        log.info("Claude %s (%s): %d rounds, input %d, cache read %d, cache write %d, output %d tokens",
-                 label, model, rounds, used["input_tokens"], used["cache_read_input_tokens"],
-                 used["cache_creation_input_tokens"], used["output_tokens"])
-    if final is None:
-        raise RuntimeError("Claude returned no response.")
-    if final.stop_reason == "refusal":
-        category = final.stop_details.category if final.stop_details else None
-        raise RuntimeError(f"Claude declined the request (category: {category}).")
-    if final.stop_reason == "max_tokens":
-        raise RuntimeError("Claude's response hit max_tokens before finishing.")
+        log.info("LLM %s (%s): %d rounds, input %d, cached %d, output %d tokens", label, model, rounds,
+                 used["prompt_tokens"], used["cached_tokens"], used["completion_tokens"])
     return final
 
 
-def describe_with_llm(report: dict[str, Any], roots: dict[str, Path], model: str = DEFAULT_MODEL) -> dict[str, Any]:
+def describe_with_llm(report: dict[str, Any], roots: dict[str, Path], model: str = DEFAULT_MODEL,
+                      base_url: str | None = None, api_key: str | None = None) -> dict[str, Any]:
     captured: dict[str, Any] = {}
-    run_claude(
+    run_llm(
         SYSTEM_PROMPT,
         f"Repositories available: {', '.join(sorted(roots))}. "
         f"Capability ids: {', '.join(c['id'] for c in report['capabilities'])}. Crawl them and submit the capabilities.",
         crawl_tools(roots, report, captured),
         model,
         max_iterations=40,
+        base_url=base_url or llm_settings()["base_url"],
+        api_key=api_key or llm_settings()["api_key"] or "",
         label="crawl",
+        done=lambda: "draft" in captured,
     )
     if "draft" not in captured:
-        raise RuntimeError("Claude did not submit capabilities.")
+        raise RuntimeError("The model did not submit capabilities.")
     return report_builder.merge_llm(report, captured["draft"], roots, model)
+
+
+def llm_settings() -> dict[str, str | None]:
+    """LLM_* settings, falling back to the older ANTHROPIC_* names. *_API_KEY_FILE reads a Vault-injected file."""
+    def first(*names: str) -> str | None:
+        for name in names:
+            if os.environ.get(name):
+                return os.environ[name]
+            if path := os.environ.get(f"{name}_FILE"):
+                return Path(path).read_text(encoding="utf-8").strip() or None
+        return None
+
+    return {"api_key": first("LLM_API_KEY", "ANTHROPIC_API_KEY"),
+            "base_url": first("LLM_BASE_URL", "ANTHROPIC_BASE_URL") or DEFAULT_BASE_URL,
+            "model": first("LLM_MODEL", "ANTHROPIC_MODEL") or DEFAULT_MODEL}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -216,8 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref", help="Branch, tag or commit of the module repo (default: its default branch)")
     parser.add_argument("--score-repo", help="Optional Git URL or local path of a Score workload repo with .score-k8s provisioners")
     parser.add_argument("--score-ref", help="Branch, tag or commit of the Score repo")
-    parser.add_argument("--no-llm", action="store_true", help="Return the parsed facts only, without calling Claude")
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--no-llm", action="store_true", help="Return the parsed facts only, without calling the LLM")
+    parser.add_argument("--model", default=llm_settings()["model"], help="Default: LLM_MODEL")
+    parser.add_argument("--base-url", default=llm_settings()["base_url"], help="Default: LLM_BASE_URL")
     parser.add_argument("--output", type=Path, help="Write the JSON report here instead of stdout")
     args = parser.parse_args(argv)
 
@@ -228,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         result = report_builder.build(modules, score)
         if not args.no_llm:
             roots = {"modules": modules.path} | ({"score": score.path} if score else {})
-            result = describe_with_llm(result, roots, args.model)
+            result = describe_with_llm(result, roots, args.model, base_url=args.base_url)
 
     text = json.dumps(result, indent=2, default=str)
     if args.output:

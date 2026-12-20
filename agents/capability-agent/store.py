@@ -1,7 +1,7 @@
 """Reads the Git repos and caches the result per commit.
 
 Two views, with different costs:
-  current(): the LLM crawl (Claude describes the capabilities). Used only for list_capabilities.
+  current(): the LLM crawl (the model describes the capabilities). Used only for list_capabilities.
   facts():   deterministic Terraform and Score facts from Git, no LLM. Used for everything else, including every
              score-api call, check_request and start-up. It reuses the LLM crawl when that is for the same commits.
 """
@@ -25,7 +25,7 @@ import report as report_builder
 from git_source import checkout, remote_commit
 
 log = logging.getLogger(__name__)
-Describer = Callable[[dict[str, Any], dict[str, Path]], dict[str, Any]]
+Describer = Callable[[dict[str, Any], dict[str, Path]], dict[str, Any]] | None   # None: no LLM, facts only
 
 # Files in the Score repo that define capabilities. Anything else there (state.yaml, workloads/,
 # generated/, manifests) changes on every provisioning request and does not change what can be deployed.
@@ -83,7 +83,7 @@ class CapabilityStore:
         self._lock = threading.Lock()
         self._dirs: deque[Path] = deque()
         self._builds = 0
-        # Cost guards: every LLM crawl is a paid Claude run, so failures back off (1, 2, 4 ... 30 minutes)
+        # Cost guards: every LLM crawl is a paid model run, so failures back off (1, 2, 4 ... 30 minutes)
         # and at most max_crawls_per_hour crawls run in any hour. A failing crawl can no longer loop.
         self.max_crawls_per_hour = max_crawls_per_hour
         self._llm_crawls: deque[float] = deque()
@@ -153,7 +153,7 @@ class CapabilityStore:
             return self._facts
 
     def current(self) -> Snapshot:
-        """LLM crawl for the commits the refs point to now; crawls with Claude if they moved. list_capabilities only."""
+        """LLM crawl for the commits the refs point to now; crawls with the LLM if they moved. list_capabilities only."""
         with self._lock:
             if self._snapshot and time.time() - self._checked_at < self.check_interval:
                 return self._snapshot
@@ -188,7 +188,17 @@ class CapabilityStore:
         over the current facts instead of serving its stale parameters: a variable removed from the modules must
         disappear from the tools at once, without waiting for (or paying for) a new crawl.
         """
-        llm = self.current()
+        if self.describe is None:
+            return self.facts()   # no LLM configured: the deterministic facts, free
+        try:
+            llm = self.current()
+        except Exception as exc:
+            # No crawl to serve (the model or key failed, or the agent is backing off or out of budget): answer from
+            # the deterministic facts instead of failing discovery. Tools, inputs and validation are the same; only
+            # the prose is plainer. current() keeps its backoff, so this never re-runs a paid crawl in a loop.
+            facts = self.facts()
+            log.warning("Serving the deterministic facts at %s without LLM descriptions: %s", facts.commits, exc)
+            return facts
         facts = self.facts()
         if llm.commits == facts.commits:
             return llm
@@ -235,7 +245,7 @@ class CapabilityStore:
                 report = self._reuse(modules, score)
             if report is None:
                 self._spend_crawl_budget()
-                log.info("Agent crawling %s@%s with Claude", self.module_repo, modules.commit)
+                log.info("Agent crawling %s@%s with the LLM", self.module_repo, modules.commit)
                 report = self.describe(report_builder.build(modules, score), roots)
         except Exception:
             # Nothing is cached, so the next request crawls again.

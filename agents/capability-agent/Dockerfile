@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# Score capability agent: A2A server where a Claude agent crawls Terraform/Score repos in Git.
-# Needs only git + Python; no Terraform, kubectl or cloud credentials. Runtime needs ANTHROPIC_API_KEY.
+# Score capability agent: A2A server where an LLM agent (any model, OpenAI-compatible API) crawls Terraform/Score
+# repos in Git. Needs only git + Python; no Terraform, kubectl or cloud credentials. LLM_API_KEY is optional:
+# without it, list_capabilities answers from the deterministic facts.
 #
 # Build from this directory:
 #   podman build --cgroup-manager=cgroupfs -t docker.io/abdurrahman126/score-capability-agent:0.1.0 .
